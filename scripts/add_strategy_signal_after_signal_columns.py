@@ -37,6 +37,10 @@ async def main() -> None:
 
         for schema in schemas:
             try:
+                # ALTER TABLE needs a brief exclusive lock; if a live query
+                # holds the table, give up after 5s (re-run is safe) rather
+                # than queue every other signal query behind this ALTER.
+                await session.execute(text("SET LOCAL lock_timeout = '5s'"))
                 await session.execute(
                     text(
                         f'ALTER TABLE "{schema}"."StrategySignal" '
