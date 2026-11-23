@@ -304,8 +304,18 @@ class StrategySignal(TenantBase):
     # additive: existing rows (and any client older than this change)
     # simply have it as None — report code must tolerate that.
     exit_price: Mapped[float | None] = mapped_column(DECIMAL(18, 4), nullable=True)
+    # The row's day High/Low — includes prices from BEFORE the signal fired.
     running_high: Mapped[float | None] = mapped_column(DECIMAL(18, 4), nullable=True)
     running_low: Mapped[float | None] = mapped_column(DECIMAL(18, 4), nullable=True)
+    # Desktop client issue #127: the high/low made AFTER the signal (starts
+    # at the entry price) and when the trigger first turned true ("active
+    # since"). Nullable and additive — existing rows / older clients leave
+    # them None. Existing tenant schemas need
+    # scripts/add_strategy_signal_after_signal_columns.py BEFORE this code
+    # is deployed (create_all never alters an existing table).
+    high_after_signal: Mapped[float | None] = mapped_column(DECIMAL(18, 4), nullable=True)
+    low_after_signal: Mapped[float | None] = mapped_column(DECIMAL(18, 4), nullable=True)
+    active_since: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     score: Mapped[float | None] = mapped_column(DECIMAL(18, 4), nullable=True)
     risk_reward: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     metrics: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)

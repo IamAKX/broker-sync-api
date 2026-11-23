@@ -25,6 +25,7 @@ def test_tenant_metadata_registers_strategy_signal_model():
         "direction", "status", "entry_time", "entry_price", "resolved_at",
         "exit_price", "running_high", "running_low", "score", "risk_reward",
         "metrics", "event_time", "created_at", "updated_at",
+        "high_after_signal", "low_after_signal", "active_since",
     }
 
 
@@ -279,6 +280,9 @@ def test_upsert_signal_derives_event_time_from_resolved_at_when_present(monkeypa
             exit_price = fields["exit_price"]
             running_high = fields["running_high"]
             running_low = fields["running_low"]
+            high_after_signal = fields.get("high_after_signal")
+            low_after_signal = fields.get("low_after_signal")
+            active_since = fields.get("active_since")
             score = fields["score"]
             risk_reward = fields["risk_reward"]
             metrics = fields["metrics"]
@@ -326,6 +330,9 @@ def test_upsert_signal_falls_back_to_entry_time_when_still_open(monkeypatch):
             exit_price = fields["exit_price"]
             running_high = fields["running_high"]
             running_low = fields["running_low"]
+            high_after_signal = fields.get("high_after_signal")
+            low_after_signal = fields.get("low_after_signal")
+            active_since = fields.get("active_since")
             score = fields["score"]
             risk_reward = fields["risk_reward"]
             metrics = fields["metrics"]
@@ -403,3 +410,40 @@ def test_clear_signals_deletes_and_commits(monkeypatch):
     asyncio.run(strategy_signal_service.clear_signals(session, str(uuid.uuid4())))
     assert len(calls) == 1
     assert session.committed is True
+
+
+def test_upsert_signal_round_trips_after_signal_high_low_and_active_since(monkeypatch):
+    """Desktop client issue #127: the high/low made AFTER the signal and when
+    the trigger first turned true are stored and returned, separate from the
+    day's running_high/running_low."""
+    from app.schemas.strategy_signals import StrategySignalUpsertRequest
+    from app.services import strategy_signal_service
+
+    captured = {}
+
+    async def fake_upsert_for_user(session, user_id, signal_id, **fields):
+        captured.update(fields)
+        row = type("_Row", (), dict(fields, id=signal_id))
+        return row()
+
+    monkeypatch.setattr(strategy_signal_service, "upsert_for_user", fake_upsert_for_user)
+    active = datetime(2026, 11, 16, 12, 47)
+    payload = StrategySignalUpsertRequest(
+        strategy_id=str(uuid.uuid4()), strategy_name="FHIGH&WTOP BUY", symbol="SBIN",
+        direction="BUY", status="stopped_out", entry_time=datetime(2026, 11, 16, 12, 49),
+        entry_price=1090.65, running_high=1099.0, high_after_signal=1092.0, low_after_signal=1086.0,
+        active_since=active,
+    )
+    result = asyncio.run(
+        strategy_signal_service.upsert_signal(_FakeSession(), str(uuid.uuid4()), str(uuid.uuid4()), payload)
+    )
+    assert captured["high_after_signal"] == 1092.0 and captured["active_since"] == active
+    assert result.running_high == 1099.0 and result.high_after_signal == 1092.0
+    assert result.low_after_signal == 1086.0 and result.active_since == active
+
+
+def test_upsert_request_still_accepts_a_client_without_the_new_fields():
+    from app.schemas.strategy_signals import StrategySignalUpsertRequest
+    payload = StrategySignalUpsertRequest(
+        strategy_id=str(uuid.uuid4()), strategy_name="X", symbol="INFY", direction="BUY", status="open")
+    assert payload.high_after_signal is None and payload.active_since is None

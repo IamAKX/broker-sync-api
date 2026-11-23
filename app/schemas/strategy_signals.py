@@ -35,6 +35,10 @@ class StrategySignalUpsertRequest(BaseModel):
     exit_price: float | None = None
     running_high: float | None = None
     running_low: float | None = None
+    # Desktop client issue #127 — see app/models/tenant.py::StrategySignal.
+    high_after_signal: float | None = None
+    low_after_signal: float | None = None
+    active_since: datetime | None = None
     score: float | None = None
     risk_reward: dict | None = None
     metrics: dict = Field(default_factory=dict)
@@ -54,6 +58,9 @@ class StrategySignalResponse(BaseModel):
     exit_price: float | None
     running_high: float | None
     running_low: float | None
+    high_after_signal: float | None = None
+    low_after_signal: float | None = None
+    active_since: datetime | None = None
     score: float | None
     risk_reward: dict | None
     metrics: dict
