@@ -33,7 +33,8 @@ a table the target tenant already has rows in:
     InceptionFormulaVariable) is private per user_id even within one
     schema (see those models' own docstrings) — copied table by table,
     each only when *target_user_id*'s own rows in that table are currently
-    empty, with a freshly generated id (Python uuid4, not the admin's own
+    empty (UserSetting: per key — the user's own keys are kept, the rest
+    copied), with a freshly generated id (Python uuid4, not the admin's own
     id) and user_id rewritten to target_user_id. A genuine independent
     copy, not a shared/aliased row.
 
@@ -46,6 +47,13 @@ Runs on app.db.central_session.CentralSessionLocal (no schema_translate_map
 bound) rather than a get_tenant_db-style scoped session, specifically
 because it needs to reference TWO schemas (admin's and the target's) in
 the same statement/transaction.
+
+Size: the large Group A tables are copied one trade_date per statement,
+under a raised per-statement limit (settings.db_seed_statement_timeout_ms),
+because one INSERT ... SELECT of the whole LmvDailySnapshot (~1.5M rows by
+Nov 2026) exceeded the API's 30s statement_timeout — the 2026-11-24 signup
+(sdr_dss) got an empty tenant that way. The whole seed is still ONE
+transaction: all or nothing, so a failed or cancelled seed is safe to re-run.
 """
 
 import json
@@ -55,6 +63,7 @@ from datetime import datetime, timezone
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.deps import ADMIN_EMAIL
 
 GROUP_A_TABLES = [
@@ -90,17 +99,59 @@ async def _find_admin_tenant(session: AsyncSession) -> tuple[str, uuid.UUID] | N
     return (row[0], row[1]) if row is not None else None
 
 
+async def _target_columns(session: AsyncSession, schema: str, table: str) -> list[str]:
+    """The target table's columns, by name. The copy names them explicitly
+    instead of INSERT ... SELECT *, which silently depends on both schemas
+    having the same column ORDER — an ALTER TABLE ADD COLUMN on an older
+    schema appends, while a new schema gets the model's order."""
+    rows = (await session.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = :schema AND table_name = :table ORDER BY ordinal_position"
+    ), {"schema": schema, "table": table})).all()
+    return [r[0] for r in rows]
+
+
+async def _copy_group_a_table(
+    session: AsyncSession, admin_schema: str, target_schema: str, table: str,
+) -> int:
+    """Copies one Group A table. Tables keyed by trade_date (all the large
+    ones — LmvDailySnapshot is ~1.5M rows and grows every trading day) are
+    copied one trade_date per statement, so no single statement grows with
+    the admin's history: more days means more statements, not a bigger
+    one. Returns the number of rows copied."""
+    cols = await _target_columns(session, target_schema, table)
+    col_sql = ", ".join(f'"{c}"' for c in cols)
+    insert = (
+        f'INSERT INTO "{target_schema}"."{table}" ({col_sql}) '
+        f'SELECT {col_sql} FROM "{admin_schema}"."{table}"'
+    )
+    if "trade_date" not in cols:
+        return (await session.execute(text(insert))).rowcount
+
+    dates = (await session.execute(text(
+        f'SELECT DISTINCT trade_date FROM "{admin_schema}"."{table}" ORDER BY trade_date'
+    ))).scalars().all()
+    copied = 0
+    for day in dates:
+        result = await session.execute(text(insert + " WHERE trade_date = :day"), {"day": day})
+        copied += result.rowcount
+    return copied
+
+
 async def _seed_group_a(session: AsyncSession, admin_schema: str, target_schema: str) -> dict[str, str]:
+    # Hold the target's Stock table for the rest of this transaction, so a
+    # write from the new user's desktop app (e.g. an LMV upload creating
+    # Stock rows) waits for the seed to commit instead of racing the
+    # empty-check below and colliding with the copied ids.
+    await session.execute(text(f'LOCK TABLE "{target_schema}"."Stock" IN EXCLUSIVE MODE'))
     stock_count = await session.scalar(text(f'SELECT COUNT(*) FROM "{target_schema}"."Stock"'))
     if stock_count:
         return {t: "skipped (target already has data)" for t in GROUP_A_TABLES}
 
     report: dict[str, str] = {}
     for table in GROUP_A_TABLES:
-        result = await session.execute(text(
-            f'INSERT INTO "{target_schema}"."{table}" SELECT * FROM "{admin_schema}"."{table}"'
-        ))
-        report[table] = f"copied ({result.rowcount} rows)"
+        copied = await _copy_group_a_table(session, admin_schema, target_schema, table)
+        report[table] = f"copied ({copied} rows)"
 
     for table in _GROUP_A_SERIAL_TABLES:
         await session.execute(text(
@@ -176,12 +227,11 @@ async def _copy_user_setting(
     session: AsyncSession, admin_schema: str, admin_user_id: uuid.UUID,
     target_schema: str, target_user_id: uuid.UUID,
 ) -> str:
-    existing = await session.scalar(text(
-        f'SELECT COUNT(*) FROM "{target_schema}"."UserSetting" WHERE user_id = :uid'
-    ), {"uid": target_user_id})
-    if existing:
-        return "skipped (target already has data)"
-
+    """Per KEY, not per table: the new user's desktop app saves a couple of
+    its own settings (notification_channels_enabled, scheduler_last_fired)
+    within minutes of the first login, and a whole-table "already has data"
+    skip then lost every other admin setting. The user's own keys win
+    (ON CONFLICT DO NOTHING); every key they don't have is copied."""
     rows = (await session.execute(text(
         f'SELECT key, value FROM "{admin_schema}"."UserSetting" WHERE user_id = :uid'
     ), {"uid": admin_user_id})).mappings().all()
@@ -189,15 +239,19 @@ async def _copy_user_setting(
         return "nothing to copy"
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    copied = 0
     for row in rows:
-        await session.execute(text(
+        result = await session.execute(text(
             f'INSERT INTO "{target_schema}"."UserSetting" (user_id, key, value, updated_at) '
-            f"VALUES (:user_id, :key, CAST(:value AS JSONB), :updated_at)"
+            f"VALUES (:user_id, :key, CAST(:value AS JSONB), :updated_at) "
+            f"ON CONFLICT (user_id, key) DO NOTHING"
         ), {
             "user_id": target_user_id, "key": row["key"],
             "value": json.dumps(row["value"]), "updated_at": now,
         })
-    return f"copied ({len(rows)} rows)"
+        copied += result.rowcount or 0
+    kept = len(rows) - copied
+    return f"copied ({copied} rows)" + (f", kept the user's own {kept}" if kept else "")
 
 
 async def _seed_group_b(
@@ -219,6 +273,47 @@ async def _seed_group_b(
     return report
 
 
+async def _use_seed_timeouts(session: AsyncSession) -> None:
+    """The API's 30s per-statement limit (set on every pooled connection)
+    is meant for request queries; raise it for this transaction only.
+    SET LOCAL ends with the transaction, so the pooled connection goes back
+    with the normal limit."""
+    seed_ms = int(settings.db_seed_statement_timeout_ms)
+    await session.execute(text(f"SET LOCAL statement_timeout = {seed_ms}"))
+    await session.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = {seed_ms}"))
+
+
+async def reset_seeded_data(
+    session: AsyncSession, target_schema: str, target_user_id: uuid.UUID,
+) -> dict[str, str]:
+    """Clears what a seed writes, so the next seed_tenant_from_admin() in the
+    SAME transaction gives the tenant a clean copy of the admin's current
+    data (the gates above skip anything non-empty otherwise). For the
+    operator's "clean re-sync" of one tenant via
+    scripts/backfill_tenant_seed.py --reset; never called on signup.
+
+    Deletes: every Group A table (child tables before Stock/Metric), and the
+    target user's own strategies / formula variables. Keeps: UserSetting
+    (the copy merges per key and the user's own keys win) and anything not
+    listed here (signals, alerts, ...). Refuses the admin's own schema.
+    Caller commits or rolls back."""
+    admin = await _find_admin_tenant(session)
+    if admin is not None and admin[0] == target_schema:
+        raise ValueError(f"refusing to reset the admin tenant's own schema ({target_schema})")
+    await _use_seed_timeouts(session)
+
+    report: dict[str, str] = {}
+    for table in reversed(GROUP_A_TABLES):
+        result = await session.execute(text(f'DELETE FROM "{target_schema}"."{table}"'))
+        report[table] = f"cleared ({result.rowcount} rows)"
+    for table in _STRATEGY_SHAPED_TABLES + _VARIABLE_SHAPED_TABLES:
+        result = await session.execute(text(
+            f'DELETE FROM "{target_schema}"."{table}" WHERE user_id = :uid'
+        ), {"uid": target_user_id})
+        report[table] = f"cleared ({result.rowcount} rows)"
+    return report
+
+
 async def seed_tenant_from_admin(
     session: AsyncSession, target_schema: str, target_user_id: uuid.UUID,
 ) -> dict[str, str]:
@@ -236,6 +331,8 @@ async def seed_tenant_from_admin(
     admin_schema, admin_user_id = admin
     if admin_schema == target_schema:
         return {}
+
+    await _use_seed_timeouts(session)
 
     report = await _seed_group_a(session, admin_schema, target_schema)
     report.update(await _seed_group_b(

@@ -13,7 +13,15 @@ schema in _SKIP_SCHEMAS — test/CI fixture tenants that should never receive
 a copy of the admin's real strategies.
 
 Run on the server:  .venv/bin/python scripts/backfill_tenant_seed.py
+One tenant only:    .venv/bin/python scripts/backfill_tenant_seed.py --schema sdr_dss
+Clean re-sync:      .venv/bin/python scripts/backfill_tenant_seed.py --schema sdr_dss --reset
+  (--reset clears that tenant's seeded data — Stock/Metric/history/LMV
+  snapshots and the user's strategies + formula variables — then copies the
+  admin's current data, in one transaction: on any error nothing changes.
+  The user's own settings keys are kept. Requires --schema.)
 """
+
+import argparse
 
 import asyncio
 import sys
@@ -25,7 +33,7 @@ sys.path.insert(0, ".")
 from app.core.deps import ADMIN_EMAIL  # noqa: E402
 from app.db.central_session import CentralSessionLocal  # noqa: E402
 from app.models.central import Tenant, User  # noqa: E402
-from app.services.tenant_seed_service import seed_tenant_from_admin  # noqa: E402
+from app.services.tenant_seed_service import reset_seeded_data, seed_tenant_from_admin  # noqa: E402
 
 # e2e_dss: created by the backend's own end-to-end test suite (fake
 # @example.com email) — reseeded/wiped by test runs regardless, and
@@ -33,7 +41,7 @@ from app.services.tenant_seed_service import seed_tenant_from_admin  # noqa: E40
 _SKIP_SCHEMAS = {"e2e_dss"}
 
 
-async def main() -> None:
+async def main(only_schema: str | None, reset: bool) -> None:
     async with CentralSessionLocal() as session:
         rows = (
             await session.execute(
@@ -43,6 +51,8 @@ async def main() -> None:
 
         for tenant, user in rows:
             schema = tenant.schema_name
+            if only_schema and schema != only_schema:
+                continue
             if schema in _SKIP_SCHEMAS:
                 print(f"{schema:20s}  SKIPPED (excluded)")
                 continue
@@ -51,6 +61,9 @@ async def main() -> None:
                 continue
 
             try:
+                if reset:
+                    for table, outcome in (await reset_seeded_data(session, schema, user.id)).items():
+                        print(f"{schema:20s}  reset {table:26s} {outcome}")
                 report = await seed_tenant_from_admin(session, schema, user.id)
                 await session.commit()
             except Exception as exc:
@@ -67,4 +80,11 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--schema", help="seed only this tenant schema")
+    parser.add_argument("--reset", action="store_true",
+                        help="clear that tenant's seeded data first (needs --schema)")
+    args = parser.parse_args()
+    if args.reset and not args.schema:
+        parser.error("--reset needs --schema")
+    asyncio.run(main(args.schema, args.reset))

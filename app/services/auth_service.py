@@ -1,3 +1,5 @@
+import asyncio
+import traceback
 import uuid
 from datetime import datetime, timezone
 
@@ -80,9 +82,21 @@ async def signup(
     # exit, so an explicit commit is required here, matching login()/refresh() below.
     await session.commit()
 
-    await _seed_new_tenant_best_effort(tenant.schema_name, user.id)
+    # In the background: the copy takes tens of seconds today and grows with
+    # the admin's history, and signup must not wait on it (or time out the
+    # desktop client). The account works immediately; the data appears when
+    # the seed commits. A failed seed is logged and can be re-run with
+    # scripts/backfill_tenant_seed.py --schema <schema>.
+    task = asyncio.create_task(_seed_new_tenant_best_effort(tenant.schema_name, user.id))
+    _background_seeds.add(task)
+    task.add_done_callback(_background_seeds.discard)
 
     return tokens
+
+
+# Strong references to running background seeds (asyncio keeps only weak
+# ones, so an unreferenced task can be garbage-collected mid-copy).
+_background_seeds: set[asyncio.Task] = set()
 
 
 async def _seed_new_tenant_best_effort(schema_name: str, user_id: uuid.UUID) -> None:
@@ -107,8 +121,19 @@ async def _seed_new_tenant_best_effort(schema_name: str, user_id: uuid.UUID) -> 
             report = await seed_tenant_from_admin(seed_session, schema_name, user_id)
             await seed_session.commit()
         logger.info("tenant_seed.done", schema_name=schema_name, report=report)
-    except Exception:
-        logger.exception("tenant_seed.failed", schema_name=schema_name)
+    except asyncio.CancelledError:
+        # Worker shut down mid-copy (deploy / max-requests restart): the
+        # transaction rolls back, so the tenant is left untouched and safe
+        # to re-seed with scripts/backfill_tenant_seed.py --schema.
+        logger.error("tenant_seed.cancelled", schema_name=schema_name)
+        raise
+    except Exception as exc:
+        # error/traceback as explicit fields: the JSON log renderer drops
+        # exc_info, so the 2026-11-24 failure was logged without its cause.
+        logger.error(
+            "tenant_seed.failed", schema_name=schema_name,
+            error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc(),
+        )
 
 
 async def login(session: AsyncSession, email: str, password: str) -> TokenResponse:

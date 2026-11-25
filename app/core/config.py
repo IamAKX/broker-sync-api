@@ -46,6 +46,13 @@ class Settings(BaseSettings):
     # long (ms) — guards against a handler that errored/hung after BEGIN
     # without COMMIT/ROLLBACK pinning a connection (and any locks) forever.
     db_idle_in_transaction_timeout_ms: int = 60000
+    # Per-statement limit (ms) for the signup starter-data copy only
+    # (app.services.tenant_seed_service). The copy is split into one
+    # statement per trade_date, so each statement stays small however many
+    # days the admin accumulates; this is a generous ceiling for one of
+    # those, not for the whole copy. The 30s API limit above killed the old
+    # single-statement copy once LmvDailySnapshot reached ~1.5M rows.
+    db_seed_statement_timeout_ms: int = 300000
 
     jwt_secret: str
     jwt_access_expiry_minutes: int = 30
