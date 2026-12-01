@@ -411,9 +411,49 @@ def test_resolve_date_bounds_skips_instrument_with_no_new_dates():
     assert _resolve_date_bounds({"ABB_I": _Instr()}, {}) == []
 
 
+# ── app.repositories.instrument_repo.get_incomplete_trade_dates (#170) ────
+
+def test_get_incomplete_trade_dates_flags_days_missing_near_month_bars():
+    from types import SimpleNamespace
+
+    from app.repositories.instrument_repo import get_incomplete_trade_dates
+
+    captured = {}
+    rows = [
+        SimpleNamespace(trade_date=date(2026, 11, 24), near=220, next=218),
+        SimpleNamespace(trade_date=date(2026, 11, 25), near=0, next=218),     # the real #170 day
+        SimpleNamespace(trade_date=date(2026, 11, 26), near=150, next=218),   # partial
+        SimpleNamespace(trade_date=date(2026, 11, 27), near=218, next=0),     # _II late is fine
+    ]
+
+    class _Session:
+        async def execute(self, stmt):
+            captured["sql"] = str(stmt.compile(compile_kwargs={"literal_binds": True}))
+            return iter(rows)
+
+    result = asyncio.run(get_incomplete_trade_dates(_Session(), date(2026, 11, 20)))
+    assert result == [date(2026, 11, 25), date(2026, 11, 26)]
+    assert "'%\\_I'" in captured["sql"] and "'%\\_II'" in captured["sql"]
+    assert "2026-11-20" in captured["sql"]
+
+
 # ── app.services.inception_vendor_sync_service.sync_nfofut_from_vendor ────
 # Full orchestration — fakes/monkeypatches every I/O boundary (repo calls,
 # eqldata_client calls) so this stays a fast, offline unit test.
+
+@pytest.fixture(autouse=True)
+def _no_incomplete_days(monkeypatch, request):
+    """Orchestration tests run against a fake session; unless a test says
+    otherwise, no recent day is partially loaded."""
+    if request.node.name.startswith("test_get_incomplete_trade_dates"):
+        return
+    from app.repositories import instrument_repo
+
+    async def _none(session, since):
+        return []
+
+    monkeypatch.setattr(instrument_repo, "get_incomplete_trade_dates", _none)
+
 
 class _FakeSession:
     def __init__(self):
@@ -729,3 +769,63 @@ def test_sync_relogs_in_and_retries_instrument_list_after_401(monkeypatch):
     result = asyncio.run(svc.sync_nfofut_from_vendor(_Sess(), email="e", password="p", exchange="NFOFUT"))
     assert result.status == "ok"
     assert len(logins) == 2 and list_calls == ["tok1", "tok2"]
+
+
+def test_sync_refetches_a_partially_loaded_recent_day(monkeypatch):
+    """#170: 2026-11-25 had _II bars but no _I bars. MAX(trade_date) was
+    already past it, so the old "from last date + 1" never fetched it again."""
+    from app.core.config import settings
+    from app.repositories import instrument_repo
+    from app.services import eqldata_client, inception_vendor_sync_service as svc
+
+    monkeypatch.setattr(settings, "eqldata_email", "e@x.com")
+    monkeypatch.setattr(settings, "eqldata_password", "pw")
+    last_available = date.today()
+    partial_day = last_available - __import__("datetime").timedelta(days=7)
+
+    async def _latest(session):
+        return last_available
+
+    since_seen = []
+
+    async def _incomplete(session, since):
+        since_seen.append(since)
+        return [partial_day]
+
+    class _Instr:
+        id = 1
+        first_traded_date = date(2013, 1, 1)
+        last_traded_date = last_available
+
+    async def _get_or_create(session, symbols):
+        return {"ABB_I": _Instr()}
+
+    async def _upsert(session, rows):
+        return len(rows)
+
+    async def _noop(*a, **kw):
+        return None
+
+    fetch_calls = []
+
+    def _fetch(token, instruments, from_date, to_date, base_url):
+        fetch_calls.append((from_date, to_date))
+        return [{"INSTRUMENT": "ABB_I", "DTYYYYMMDD": partial_day.strftime("%Y%m%d"), "OPEN": "1",
+                 "HIGH": "1", "LOW": "1", "CLOSE": "1", "VOL": "1", "OPENINT": "1"}]
+
+    monkeypatch.setattr(instrument_repo, "get_latest_trade_date", _latest)
+    monkeypatch.setattr(instrument_repo, "get_incomplete_trade_dates", _incomplete)
+    monkeypatch.setattr(instrument_repo, "get_or_create_instruments", _get_or_create)
+    monkeypatch.setattr(instrument_repo, "bulk_upsert_eod_bars", _upsert)
+    monkeypatch.setattr(instrument_repo, "bulk_upsert_trading_calendar", _noop)
+    monkeypatch.setattr(instrument_repo, "update_instrument_date_bounds", _noop)
+    monkeypatch.setattr(eqldata_client, "generate_auth_token", lambda *a, **kw: "tok")
+    monkeypatch.setattr(eqldata_client, "get_instrument_list", lambda *a, **kw: {"NFOFUT": ["NFOFUT:ABB_I"]})
+    monkeypatch.setattr(eqldata_client, "fetch_eod_range_rows", _fetch)
+
+    result = asyncio.run(svc.sync_nfofut_from_vendor(_FakeSession()))
+    assert since_seen == [last_available - __import__("datetime").timedelta(days=svc._HEAL_LOOKBACK_DAYS)]
+    assert result.status == "ok"
+    assert result.date_from == partial_day
+    assert fetch_calls == [(partial_day.isoformat(), date.today().isoformat())]
+    assert result.bars_written == 1

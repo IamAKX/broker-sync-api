@@ -153,6 +153,31 @@ async def get_latest_trade_date(session: AsyncSession) -> date | None:
     return result.scalar_one_or_none()
 
 
+async def get_incomplete_trade_dates(session: AsyncSession, since: date) -> list[date]:
+    """Trade dates on/after *since* whose near-month (_I) bars are missing or
+    clearly partial — fewer than 90% as many _I bars as _II bars that day.
+    Issue #170: the vendor published 2026-11-25's _II series but no _I rows
+    when the daily sync ran; the day was then "loaded" (MAX(trade_date)
+    moved past it) so no later sync revisited it, and every Inception
+    screen (which reads _I) showed it as empty. The vendor sync re-fetches
+    these days."""
+    near = Instrument.symbol.like("%\\_I")
+    nxt = Instrument.symbol.like("%\\_II")
+    stmt = (
+        select(
+            EodBar.trade_date,
+            func.count().filter(near).label("near"),
+            func.count().filter(nxt).label("next"),
+        )
+        .join(Instrument, Instrument.id == EodBar.instrument_id)
+        .where(EodBar.trade_date >= since)
+        .group_by(EodBar.trade_date)
+        .order_by(EodBar.trade_date)
+    )
+    result = await session.execute(stmt)
+    return [row.trade_date for row in result if row.near < 0.9 * row.next]
+
+
 async def get_or_create_instruments(session: AsyncSession, symbols: list[str]) -> dict[str, Instrument]:
     """{symbol: Instrument} for every symbol in *symbols* — inserts any that
     don't exist yet (underlying_symbol derived by stripping _I/_II,

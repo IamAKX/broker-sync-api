@@ -50,6 +50,9 @@ DEFAULT_EXCHANGE = "NFOFUT"
 _MAX_RANGE_DAYS = 366  # vendor's documented per-request cap
 _MAX_SYMBOLS_PER_REQUEST = 500  # vendor's documented per-request cap
 _ROLL_SUFFIXES = ("_I", "_II")
+# How far back each sync looks for a partially published day to re-fetch
+# (issue #170 — see instrument_repo.get_incomplete_trade_dates).
+_HEAL_LOOKBACK_DAYS = 10
 
 
 async def sync_nfofut_from_vendor(
@@ -81,6 +84,13 @@ async def sync_nfofut_from_vendor(
 
     today = date.today()
     date_from = last_available + timedelta(days=1)
+    # A recent day the vendor had only partly published when it was synced
+    # (e.g. _II rows but no _I rows) is fetched again — upserts are idempotent.
+    incomplete = await instrument_repo.get_incomplete_trade_dates(
+        session, last_available - timedelta(days=_HEAL_LOOKBACK_DAYS),
+    )
+    if incomplete:
+        date_from = min(date_from, min(incomplete))
     if date_from > today:
         return VendorSyncResponse(
             status="already_up_to_date", exchange=exchange, date_from=date_from, date_to=today,
